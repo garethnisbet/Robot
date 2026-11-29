@@ -147,3 +147,17 @@ export function setContinuousRender(key, on) {
   if (on) needsRender = true;
 }
 export function shouldRenderContinuously() { return _continuousKeys.size > 0; }
+
+// Render one frame for capture. With transparent=true the scene background is
+// dropped for this frame only, so the canvas (alpha: true) reads back with
+// alpha 0 wherever nothing was drawn. The next animate() frame restores it.
+// Lives here rather than in scene.js because websocket.js needs it, and the
+// headless engine imports websocket.js: loading scene.js builds a WebGL
+// renderer from the window size, which does not exist in Node.
+export function renderFrame({ transparent = false } = {}) {
+  orbitControls.update();
+  const bg = scene.background;
+  if (transparent) scene.background = null;
+  renderer.render(scene, activeCamera);
+  scene.background = bg;
+}

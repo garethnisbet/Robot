@@ -22,7 +22,7 @@ import {
   navCanvas, NAV_AXES, navHitTest,
   navHovered, setNavHovered, renderNavGizmo,
   snapAnim, setSnapAnim, snapClock, easeNavSnap,
-  setFloorSize, renderFrame,
+  setFloorSize,
 } from './scene.js';
 import {
   updateFK, getEEWorldPosition, getEEWorldQuaternion,
@@ -1477,7 +1477,7 @@ document.getElementById('transparentBtn').addEventListener('click', (e) => {
 });
 
 document.getElementById('screenshotBtn').addEventListener('click', async () => {
-  renderFrame({ transparent: transparentShots });
+  State.renderFrame({ transparent: transparentShots });
 
   const glCanvas = State.renderer.domElement;
   const out = document.createElement('canvas');
