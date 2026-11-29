@@ -46,15 +46,23 @@ Session routing:
   Controllers connect with ?role=controller&session=<id>
   If no session is given for a controller, messages are broadcast to all viewers.
   GET /sessions  →  list active session IDs
+
+Source files for point clouds and splats (scene JSON stores their paths):
+  GET /api/files/locate?name=<file name>[&size=<bytes>]  →  {"paths": [...]}
+  GET /api/files/read?path=<absolute path>                →  the file's bytes
+  Loopback clients only (unless --allow-remote-files), .ply/.splat/.ksplat/.spz
+  only, and only beneath the search roots (--search-root, default: home dir).
 """
 
 import argparse
 import asyncio
 import json
 import logging
+import os
 import ssl
 import subprocess
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -172,6 +180,97 @@ async def ws_handler(request):
     return ws
 
 
+# ── Point-cloud / splat source files ──────────────────────────────────────
+# A browser never learns a picked file's absolute path, so the viewer asks the
+# server (which runs on the same machine) to find it by name and size, and to
+# read it back when a saved scene is reopened. These endpoints read the local
+# disk, so they answer loopback clients only, unless --allow-remote-files is
+# given (e.g. a VR headset on the LAN), and never outside the search roots or
+# for anything but the heavy formats the viewer stores by reference.
+SOURCE_EXTS = {".ply", ".splat", ".ksplat", ".spz"}
+SKIP_DIRS = {"node_modules", "__pycache__", "proc", "sys", "dev", "snap"}
+INDEX_MAX_AGE = 60.0      # seconds before a locate re-walks the search roots
+WALK_TIME_LIMIT = 30.0    # seconds; an unbounded walk of a big disk would hang
+
+search_roots: list = [Path.home()]
+allow_remote_files = False
+_file_index = {"built": 0.0, "files": []}   # [(lower name, path, size)]
+
+
+def _file_access_allowed(request) -> bool:
+    if allow_remote_files:
+        return True
+    return request.remote in ("127.0.0.1", "::1", "localhost")
+
+
+def _under_roots(path: Path) -> bool:
+    return any(path.is_relative_to(r) for r in search_roots)
+
+
+def _build_file_index():
+    files = []
+    deadline = time.monotonic() + WALK_TIME_LIMIT
+    for root in search_roots:
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in SKIP_DIRS]
+            for fn in filenames:
+                if os.path.splitext(fn)[1].lower() in SOURCE_EXTS:
+                    full = os.path.join(dirpath, fn)
+                    try:
+                        files.append((fn.lower(), full, os.path.getsize(full)))
+                    except OSError:
+                        pass
+            if time.monotonic() > deadline:
+                log.warning(f"source-file search stopped after {WALK_TIME_LIMIT:.0f} s; "
+                            "narrow it with --search-root")
+                return files
+    return files
+
+
+async def locate_file_handler(request):
+    if not _file_access_allowed(request):
+        raise web.HTTPForbidden(text="source-file access is limited to localhost")
+    name = request.query.get("name", "")
+    if not name or Path(name).suffix.lower() not in SOURCE_EXTS:
+        raise web.HTTPBadRequest(text="name must be a .ply/.splat/.ksplat/.spz file name")
+    size = request.query.get("size")
+    size = int(size) if size and size.isdigit() else None
+
+    key = Path(name).name.lower()
+
+    async def lookup(rebuild):
+        if rebuild:
+            _file_index["files"] = await asyncio.get_running_loop().run_in_executor(None, _build_file_index)
+            _file_index["built"] = time.time()
+        found = [(p, sz) for (n, p, sz) in _file_index["files"] if n == key and os.path.isfile(p)]
+        return [h for h in found if h[1] == size] if size is not None else found
+
+    # fresh=1 (the viewer's Search button) always re-walks: the user is
+    # looking for a file that has just moved. Otherwise reuse a recent index,
+    # re-walking once on a miss in case the file is new since it was built.
+    age = time.time() - _file_index["built"]
+    fresh = request.query.get("fresh") == "1" or age > INDEX_MAX_AGE
+    hits = await lookup(fresh)
+    if not hits and not fresh:
+        hits = await lookup(True)
+    hits.sort(key=lambda h: -os.path.getmtime(h[0]))       # newest first
+    return web.json_response({"paths": [p for p, _ in hits[:50]]})
+
+
+async def read_file_handler(request):
+    if not _file_access_allowed(request):
+        raise web.HTTPForbidden(text="source-file access is limited to localhost")
+    raw = request.query.get("path", "")
+    if not raw or not os.path.isabs(raw):
+        raise web.HTTPBadRequest(text="path must be absolute")
+    path = Path(raw).resolve()
+    if path.suffix.lower() not in SOURCE_EXTS or not _under_roots(path):
+        raise web.HTTPForbidden(text="path is not a point-cloud/splat file under the search roots")
+    if not path.is_file():
+        raise web.HTTPNotFound(text="file not found")
+    return web.FileResponse(path, headers={"Content-Type": "application/octet-stream"})
+
+
 async def healthz_handler(request):
     return web.Response(text="ok")
 
@@ -226,6 +325,8 @@ def create_app(config_path=None):
     app.router.add_get("/healthz", healthz_handler)
     app.router.add_get("/sessions", sessions_handler)
     app.router.add_get("/ws", ws_handler)
+    app.router.add_get("/api/files/locate", locate_file_handler)
+    app.router.add_get("/api/files/read", read_file_handler)
     app.router.add_get("/", index_handler)
 
     app.router.add_static("/", ROOT, show_index=False)
@@ -279,7 +380,20 @@ def main():
                         help="Enable HTTPS (auto-generates self-signed cert if --cert/--key not given)")
     parser.add_argument("--cert", default=None, help="Path to SSL certificate file")
     parser.add_argument("--key", default=None, help="Path to SSL private key file")
+    parser.add_argument("--search-root", action="append", default=None, metavar="DIR",
+                        help="Directory searched for point-cloud/splat source files "
+                             "(repeatable; default: your home directory)")
+    parser.add_argument("--allow-remote-files", action="store_true", default=False,
+                        help="Let non-localhost viewers read point-cloud/splat files "
+                             "from the search roots (e.g. a VR headset on the LAN)")
     args = parser.parse_args()
+
+    global search_roots, allow_remote_files
+    if args.search_root:
+        search_roots = [Path(r).expanduser().resolve() for r in args.search_root]
+    else:
+        search_roots = [Path.home().resolve()]
+    allow_remote_files = args.allow_remote_files
 
     ssl_ctx = None
     if args.ssl or args.cert:

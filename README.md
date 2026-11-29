@@ -68,6 +68,15 @@ python3 server.py --config meca500_config.json
 ```
 Open `http://localhost:8080` in a browser. The status indicator in the top-left shows the WebSocket connection state and the session ID for this tab. Click it to open the connection info panel, which shows the full connection command, WebSocket URL, and a link to download `RemoteAPI.zip` — a self-contained bundle with `robot_ipython.py`, `robot_client.py`, the `GNKinematics` Python library, and `RobotDefinitions.py`.
 
+**Point-cloud and splat source files.** A saved scene JSON stores point clouds and splats by reference, not by value. Under `server.py` the viewer also records each file's absolute path (`sourcePath`), so reopening the scene reads the file straight back. If the file has moved, the dialog that appears offers **Search…**, which looks for the file by name under the server's search roots, as well as **Browse…** and **Skip**. Only localhost viewers can use this, and it only covers `.ply/.splat/.ksplat/.spz` files under the search roots:
+
+```bash
+python3 server.py --search-root ~/scans --search-root /data/splats   # default root: your home directory
+python3 server.py --allow-remote-files                               # also serve them to LAN viewers (e.g. a VR headset)
+```
+
+With `python3 -m http.server`, only the file name is saved, and you pick the file yourself when the scene is reopened.
+
 ## Adding New Devices
 
 ### Importing from Blender

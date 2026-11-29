@@ -17,6 +17,8 @@ import * as State from './state.js';
 import { removeCollisionMesh } from './collision.js';
 import { refreshObjectLockSelect } from './locks.js';
 import { dbSaveFileHandle, dbLoadFileHandle } from './storage.js';
+import { beginLoad, nextPaint, readFileWithProgress } from './load-status.js';
+import { locateSourcePath, searchSourceFiles, fetchSourceFile } from './source-files.js';
 
 // ============================================================
 // Loaders & colour palette
@@ -114,6 +116,10 @@ function _buildSTLPayload(entry, bufferFn, includeHeavyBuffers) {
   const skipBuffer = heavy && !includeHeavyBuffers && entry._fileName;
   if (bufferFn && !skipBuffer) rec.buffer = bufferFn(entry._buffer);
   if (heavy && entry._fileName) rec.sourceFile = entry._fileName;
+  // Absolute path (found by server.py at import) so a scene load can read the
+  // file straight back; the size lets a search tell same-named files apart.
+  if (heavy && entry._sourcePath) rec.sourcePath = entry._sourcePath;
+  if (heavy && entry._buffer) rec.sourceSize = entry._buffer.byteLength;
   if (entry.isSplat) rec.splatTint = entry._splatTint ?? 0xffffff;
   if (entry.isPointCloud) {
     rec.pointSize = entry.pointSize ?? DEFAULT_POINT_SIZE;
@@ -233,16 +239,20 @@ export function rememberSourceFileHandle(name, handle) {
   dbSaveFileHandle(name, handle).catch(() => {});
 }
 
-// Modal offering to restore the scene's splat/point-cloud file(s). Resolves to
-// a Map of file name -> File (possibly empty), or null if the user skips.
+// Modal offering to restore the scene's splat/point-cloud file(s). `wanted`
+// is [{ name, path, size }], path being where the scene last saw the file.
+// Resolves to a Map of file name -> File or { path } (possibly empty), or
+// null if the user skips.
 //
-// Both ways out of this dialog need transient user activation:
+// Browse and "Load last location" need transient user activation:
 // showOpenFilePicker() and FileSystemFileHandle.requestPermission() throw
 // without it. A scene load is many seconds of device GLB fetches past the
 // click that started it, so the activation from that click is long gone — the
 // picker must be opened from a button in *this* dialog, synchronously inside
-// the click handler, and never from the restore flow itself.
-function _promptForSourceFiles(names, handles) {
+// the click handler, and never from the restore flow itself. Search needs no
+// activation: server.py looks for the files by name and reads them by path.
+function _promptForSourceFiles(wanted, handles) {
+  const names = wanted.map(w => w.name);
   return new Promise((resolve) => {
     const overlay = document.createElement('div');
     overlay.style.cssText =
@@ -251,34 +261,52 @@ function _promptForSourceFiles(names, handles) {
     const box = document.createElement('div');
     box.style.cssText =
       'background:#1e1e28;color:#eee;padding:20px 24px;border-radius:8px;' +
-      'max-width:440px;font:13px/1.5 sans-serif;box-shadow:0 4px 24px rgba(0,0,0,0.5);';
+      'max-width:560px;max-height:80vh;overflow:auto;font:13px/1.5 sans-serif;' +
+      'box-shadow:0 4px 24px rgba(0,0,0,0.5);';
 
     const title = document.createElement('div');
     title.style.cssText = 'font-weight:bold;margin-bottom:8px;';
     title.textContent = 'Scene references external file' + (names.length > 1 ? 's' : '');
     box.appendChild(title);
 
+    const anyPath = wanted.some(w => w.path);
     const msg = document.createElement('div');
     msg.style.cssText = 'margin-bottom:8px;color:#bbb;';
-    msg.textContent = 'Only the position and orientation were saved in the scene file. ' +
-                      'Load the point cloud / splat data to place ' +
-                      (names.length > 1 ? 'them' : 'it') + ' correctly.';
+    msg.textContent = (anyPath
+      ? 'The point cloud / splat data was not found where the scene expected it. '
+      : 'Only the position and orientation were saved in the scene file. ') +
+      'Load the data to place ' + (names.length > 1 ? 'them' : 'it') + ' correctly.';
     box.appendChild(msg);
 
-    for (const n of names) {
+    // One row per file; Search fills each row's candidate list.
+    const rows = new Map();
+    for (const w of wanted) {
       const row = document.createElement('div');
-      row.style.cssText = 'color:#8cf;margin:2px 0;word-break:break-all;';
-      row.textContent = n + (handles.has(n) ? '' : '  (location not remembered)');
+      row.style.cssText = 'margin:6px 0;';
+      const nameEl = document.createElement('div');
+      nameEl.style.cssText = 'color:#8cf;word-break:break-all;';
+      nameEl.textContent = w.name + (handles.has(w.name) || w.path ? '' : '  (location not remembered)');
+      row.appendChild(nameEl);
+      if (w.path) {
+        const pathEl = document.createElement('div');
+        pathEl.style.cssText = 'color:#888;font-size:11px;word-break:break-all;';
+        pathEl.textContent = 'Expected at: ' + w.path;
+        row.appendChild(pathEl);
+      }
+      const results = document.createElement('div');
+      results.style.cssText = 'font-size:11px;margin-top:2px;';
+      row.appendChild(results);
       box.appendChild(row);
+      rows.set(w.name, results);
     }
 
     const btnRow = document.createElement('div');
-    btnRow.style.cssText = 'display:flex;gap:8px;margin-top:14px;justify-content:flex-end;';
+    btnRow.style.cssText = 'display:flex;gap:8px;margin-top:14px;justify-content:flex-end;flex-wrap:wrap;';
     const mkBtn = (label, primary, onClick) => {
       const b = document.createElement('button');
       b.textContent = label;
       b.style.cssText =
-        'padding:6px 14px;border-radius:5px;border:1px solid #555;cursor:pointer;' +
+        'width:auto;margin:0;padding:6px 14px;border-radius:5px;border:1px solid #555;cursor:pointer;' +
         (primary ? 'background:#3a6ea5;color:#fff;border-color:#3a6ea5;' : 'background:#333;color:#ddd;');
       b.addEventListener('click', onClick);
       return b;
@@ -309,8 +337,59 @@ function _promptForSourceFiles(names, handles) {
       }));
     }
 
+    // Search the server's roots by file name; each file gets a list of
+    // matches, newest first, with the newest preselected.
+    const searchBtn = mkBtn('Search…', !haveHandles, async () => {
+      searchBtn.disabled = true;
+      searchBtn.textContent = 'Searching…';
+      let found = 0;
+      for (const w of wanted) {
+        const results = rows.get(w.name);
+        results.textContent = 'Searching…';
+        const paths = (await searchSourceFiles(w.name)).filter(p => p !== w.path);
+        results.textContent = '';
+        if (paths.length === 0) {
+          results.style.color = '#f99';
+          results.textContent = 'No file with this name under the server’s search roots.';
+          continue;
+        }
+        found++;
+        results.style.color = '#ccc';
+        paths.forEach((p, i) => {
+          const lab = document.createElement('label');
+          lab.style.cssText = 'display:flex;gap:6px;align-items:flex-start;cursor:pointer;word-break:break-all;margin:2px 0;';
+          const radio = document.createElement('input');
+          radio.type = 'radio';
+          radio.name = 'src_' + w.name;
+          radio.value = p;
+          radio.checked = i === 0;
+          radio.style.cssText = 'margin-top:2px;flex:none;';
+          const txt = document.createElement('span');
+          txt.textContent = p;
+          lab.append(radio, txt);
+          results.appendChild(lab);
+        });
+      }
+      searchBtn.textContent = found ? 'Search again' : 'Search…';
+      searchBtn.disabled = false;
+      useBtn.style.display = found ? '' : 'none';
+    });
+    btnRow.appendChild(searchBtn);
+
+    const useBtn = mkBtn('Use selected', true, () => {
+      const map = new Map();
+      for (const w of wanted) {
+        const sel = rows.get(w.name).querySelector('input[type=radio]:checked');
+        if (sel) map.set(w.name, { path: sel.value });
+      }
+      overlay.remove();
+      resolve(map);
+    });
+    useBtn.style.display = 'none';
+    btnRow.appendChild(useBtn);
+
     // Called synchronously from the click so the picker still has activation.
-    btnRow.appendChild(mkBtn('Browse\u2026', !haveHandles, () => {
+    btnRow.appendChild(mkBtn('Browse…', false, () => {
       overlay.remove();
       resolve(_pickSourceFiles(names));
     }));
@@ -435,8 +514,32 @@ export async function restoreSTLsFromState(records) {
     console.log('[Load Scene] Need source files:', missingFiles.map(_srcNameOf).join(', '));
     const loadingEl = document.getElementById('loading');
 
-    const handles = new Map();
+    // First choice: the absolute path saved with the scene, read through
+    // server.py. Duplicated objects share a file, so read each path once.
+    const byPath = new Map();
+    const readPath = async (path, label, size) => {
+      if (!byPath.has(path)) {
+        const st = beginLoad(label, size || 0);
+        st.update('Reading ' + path);
+        const buf = await fetchSourceFile(path, st);
+        if (buf) st.done('Read from saved path');
+        else st.fail('Not found at ' + path);
+        byPath.set(path, buf);
+      }
+      return byPath.get(path);
+    };
     for (const rec of missingFiles) {
+      if (!rec.sourcePath) continue;
+      const buf = await readPath(rec.sourcePath, _srcNameOf(rec), rec.sourceSize);
+      if (buf) {
+        rec.buffer = buf;
+        console.log('[Load Scene] Read source file from saved path:', rec.sourcePath);
+      }
+    }
+
+    let remaining = missingFiles.filter(r => !r.buffer);
+    const handles = new Map();
+    for (const rec of remaining) {
       const name = _srcNameOf(rec);
       const handle = await dbLoadFileHandle(name).catch(() => null);
       if (handle) handles.set(name, handle);
@@ -444,13 +547,13 @@ export async function restoreSTLsFromState(records) {
 
     // Keep asking while each round resolves something — a browse that picks
     // only some of the files should not strand the rest.
-    let remaining = missingFiles;
     while (remaining.length > 0) {
       if (loadingEl) {
         loadingEl.style.display = 'block';
         loadingEl.textContent = 'Waiting for source file' + (remaining.length > 1 ? 's' : '') + '…';
       }
-      const files = await _promptForSourceFiles(remaining.map(_srcNameOf), handles);
+      const wanted = remaining.map(r => ({ name: _srcNameOf(r), path: r.sourcePath || null, size: r.sourceSize || null }));
+      const files = await _promptForSourceFiles(wanted, handles);
       if (!files) break;                                   // skipped
 
       for (const rec of remaining) {
@@ -458,10 +561,29 @@ export async function restoreSTLsFromState(records) {
         let file = files.get(name) || files.get(name.toLowerCase());
         // One file wanted, one file chosen: accept it even if it was renamed.
         if (!file && remaining.length === 1 && files.size > 0) file = [...files.values()][0];
-        if (file) {
-          rec.buffer = await file.arrayBuffer();
-          console.log('[Load Scene] Resolved source file:', name, '←', file.name);
+        if (!file) continue;
+        if (file.path) {
+          // Picked from a server-side search: read by path, and save that path.
+          const buf = await readPath(file.path, name, rec.sourceSize);
+          if (buf) {
+            rec.buffer = buf;
+            rec.sourcePath = file.path;
+            console.log('[Load Scene] Resolved source file:', name, '←', file.path);
+          }
+          continue;
         }
+        const st = beginLoad(file.name, file.size);
+        try {
+          rec.buffer = await readFileWithProgress(file, st);
+          st.done('Read');
+        } catch (err) {
+          st.fail(`Failed: ${err?.message || err}`);
+          continue;
+        }
+        // A browsed file has no path in the browser; ask the server for it so
+        // the next save records where the file now lives.
+        rec.sourcePath = await locateSourcePath(file);
+        console.log('[Load Scene] Resolved source file:', name, '←', rec.sourcePath || file.name);
       }
 
       const next = remaining.filter(r => !r.buffer);
@@ -489,30 +611,30 @@ export async function restoreSTLsFromState(records) {
     }
     // Buffer may be a raw ArrayBuffer (IndexedDB) or a base64 string (file export)
     const buffer = rec.buffer instanceof ArrayBuffer ? rec.buffer : _base64ToArrayBuffer(rec.buffer);
-    let entry = null;
     const fileType = rec.fileType || 'stl';
-    const srcName = rec.sourceFile || rec.splatFile || null;
-    if (fileType === 'stl') {
-      entry = _addMeshToScene(await parseMeshGeometry(buffer, 'stl'), buffer, 'stl', rec.name, rec.color, rec.id, null);
-    } else if (fileType === 'ply' && (rec.isSplat || _isPLYGaussianSplat(buffer))) {
-      entry = _addSplatToScene(buffer, 'ply', rec.name, rec.color, rec.id, null, srcName);
-    } else if (fileType === 'ply') {
-      const geometry = plyLoader.parse(buffer);
-      if (rec.isPointCloud || _isPLYPointCloud(buffer)) {
-        entry = _addPointsToScene(geometry, buffer, rec.name, rec.color, rec.id, null, srcName);
-      } else {
-        entry = _addMeshToScene(await parseMeshGeometry(buffer, 'ply'), buffer, 'ply', rec.name, rec.color, rec.id, null);
-      }
-    } else if (fileType === 'obj') {
-      entry = _addMeshToScene(await parseMeshGeometry(buffer, 'obj'), buffer, 'obj', rec.name, rec.color, rec.id, null);
-    } else if (fileType === 'glb') {
-      try {
-        entry = _addMeshToScene(await parseMeshGeometry(buffer, 'glb'), buffer, 'glb', rec.name, rec.color, rec.id, null);
-      } catch (e) {
-        console.warn('Failed to restore GLB mesh:', rec.name, e);
-      }
-    } else if (rec.isSplat || (_splatFormatMap[fileType] && fileType !== 'ply')) {
-      entry = _addSplatToScene(buffer, fileType, rec.name, rec.color, rec.id, null, srcName);
+    // Splats and point clouds are the slow restores: give each a card and let
+    // it paint before the synchronous parse/extraction starts.
+    const heavy = rec.isSplat || rec.isPointCloud
+      || (fileType !== 'ply' && !!_splatFormatMap[fileType])
+      || (fileType === 'ply' && (_isPLYGaussianSplat(buffer) || _isPLYPointCloud(buffer)));
+    let status = null;
+    if (heavy) {
+      status = beginLoad(rec.name, buffer.byteLength);
+      status.update('Restoring…');
+      await nextPaint();
+    }
+    let entry;
+    try {
+      entry = await _restoreObject(rec, buffer, fileType, status);
+      if (entry && rec.sourcePath) entry._sourcePath = rec.sourcePath;
+    } catch (err) {
+      if (status) status.fail(`Failed: ${err?.message || err}`);
+      throw err;
+    }
+    // Splats finish asynchronously and close their own card.
+    if (status && !entry?.isSplat) {
+      const n = entry?.isPointCloud ? entry.mesh.geometry.getAttribute('position')?.count : 0;
+      status.done(n ? `Loaded ${n.toLocaleString()} points` : 'Loaded');
     }
     created.push({ rec, entry });
   }
@@ -536,6 +658,38 @@ export async function restoreSTLsFromState(records) {
     if (!entry || !rec.lockedTo) continue;
     entry.lockedTo = created.find(c => c.entry && c.rec.id === rec.lockedTo)?.entry || null;
   }
+}
+
+// Phase-1 restore of one saved object: build it at default transforms.
+async function _restoreObject(rec, buffer, fileType, status) {
+  const srcName = rec.sourceFile || rec.splatFile || null;
+  if (fileType === 'stl') {
+    return _addMeshToScene(await parseMeshGeometry(buffer, 'stl'), buffer, 'stl', rec.name, rec.color, rec.id, null);
+  }
+  if (fileType === 'ply' && (rec.isSplat || _isPLYGaussianSplat(buffer))) {
+    return _addSplatToScene(buffer, 'ply', rec.name, rec.color, rec.id, null, srcName, false, status);
+  }
+  if (fileType === 'ply') {
+    if (rec.isPointCloud || _isPLYPointCloud(buffer)) {
+      return _addPointsToScene(plyLoader.parse(buffer), buffer, rec.name, rec.color, rec.id, null, srcName);
+    }
+    return _addMeshToScene(await parseMeshGeometry(buffer, 'ply'), buffer, 'ply', rec.name, rec.color, rec.id, null);
+  }
+  if (fileType === 'obj') {
+    return _addMeshToScene(await parseMeshGeometry(buffer, 'obj'), buffer, 'obj', rec.name, rec.color, rec.id, null);
+  }
+  if (fileType === 'glb') {
+    try {
+      return _addMeshToScene(await parseMeshGeometry(buffer, 'glb'), buffer, 'glb', rec.name, rec.color, rec.id, null);
+    } catch (e) {
+      console.warn('Failed to restore GLB mesh:', rec.name, e);
+      return null;
+    }
+  }
+  if (rec.isSplat || (_splatFormatMap[fileType] && fileType !== 'ply')) {
+    return _addSplatToScene(buffer, fileType, rec.name, rec.color, rec.id, null, srcName, false, status);
+  }
+  return null;
 }
 
 // Apply one saved object record (transforms, visibility, appearance,
@@ -1016,25 +1170,52 @@ export function loadOBJFile(file, mtlFile) {
   doLoad();
 }
 
-export function loadPLYFile(file) {
-  const reader = new FileReader();
-  reader.onload = (e) => {
-    const buffer = e.target.result;
+// Ask server.py where an imported splat/point-cloud file lives on disk, so a
+// saved scene can record its absolute path. Silent no-op without the server.
+function _learnSourcePath(entry, file) {
+  if (!entry) return;
+  locateSourcePath(file).then((path) => {
+    entry._sourcePath = path;
+    if (path) console.log('[Import] Source path:', path);
+    else console.warn('[Import] Could not find the absolute path of', file.name,
+      '— the scene will only record its name (run server.py, check --search-root)');
+  });
+}
+
+export async function loadPLYFile(file) {
+  // PLY can be a mesh, a point cloud or a Gaussian splat; which one is only
+  // known once the header is read, but all three can be large, so show
+  // progress from the start.
+  const status = beginLoad(file.name, file.size);
+  try {
+    const buffer = await readFileWithProgress(file, status);
     const baseName = file.name.replace(/\.ply$/i, '');
     const color = nextColor();
     const stlId = Date.now() + '_' + Math.random().toString(36).slice(2, 8);
     if (_isPLYGaussianSplat(buffer)) {
-      _addSplatToScene(buffer, 'ply', baseName, color, stlId, null, file.name, true);
-    } else if (_isPLYPointCloud(buffer)) {
-      const geometry = plyLoader.parse(buffer);
-      _addPointsToScene(geometry, buffer, baseName, color, stlId, null, file.name, true);
+      status.update('Extracting splat points…');
+      await nextPaint();
+      const entry = _addSplatToScene(buffer, 'ply', baseName, color, stlId, null, file.name, true, status);
+      _learnSourcePath(entry, file);
+      return;                                  // splat reports its own completion
+    }
+    const isCloud = _isPLYPointCloud(buffer);
+    status.update(isCloud ? 'Parsing point cloud…' : 'Parsing mesh…');
+    await nextPaint();
+    const geometry = plyLoader.parse(buffer);
+    if (isCloud) {
+      _learnSourcePath(_addPointsToScene(geometry, buffer, baseName, color, stlId, null, file.name, true), file);
+      const n = geometry.getAttribute('position')?.count ?? 0;
+      status.done(`Loaded ${n.toLocaleString()} points`);
     } else {
-      const geometry = plyLoader.parse(buffer);
       geometry.computeVertexNormals();
       _addMeshToScene(geometry, buffer, 'ply', baseName, color, stlId, null, true);
+      status.done();
     }
-  };
-  reader.readAsArrayBuffer(file);
+  } catch (err) {
+    console.error('[PLY] Failed to load', file.name, err);
+    status.fail(`Failed: ${err?.message || err}`);
+  }
 }
 
 export async function loadGLBFile(file) {
@@ -1390,7 +1571,7 @@ function _extractSplatPointCloud(buffer) {
   return points;
 }
 
-export function _addSplatToScene(buffer, ext, name, color, stlId, transforms, fileName, zUp = false) {
+export function _addSplatToScene(buffer, ext, name, color, stlId, transforms, fileName, zUp = false, status = null) {
   const format = _splatFormatMap[ext] ?? SceneFormat.Splat;
   const blob = new Blob([buffer]);
   const blobUrl = URL.createObjectURL(blob);
@@ -1458,7 +1639,17 @@ export function _addSplatToScene(buffer, ext, name, color, stlId, transforms, fi
     format,
     splatAlphaRemovalThreshold: 5,
     showLoadingUI: false,
+    onProgress: status ? (percent, _label, loaderStatus) => {
+      // Downloading = decoding the blob (real fraction); Processing = building
+      // the splat buffers and sort structures (no fraction reported).
+      if (loaderStatus === 0) status.update('Decoding splats…', percent / 100);
+      else if (loaderStatus === 1) status.update('Building splat buffers…');
+    } : undefined,
   }).then(() => {
+    if (status) {
+      const n = collisionPoints?.geometry.getAttribute('position')?.count;
+      status.done(n ? `Loaded ${n.toLocaleString()} splats` : 'Loaded');
+    }
     if (bounds && !transforms) {
       const sizeLen = Math.sqrt(bounds.size[0]**2 + bounds.size[1]**2 + bounds.size[2]**2);
       if (sizeLen > 100) {
@@ -1485,6 +1676,7 @@ export function _addSplatToScene(buffer, ext, name, color, stlId, transforms, fi
     State.requestRender();
   }).catch((err) => {
     console.error('[Splat] Failed to load', name, err);
+    if (status) status.fail(`Failed: ${err?.message || err}`);
   });
 
   if (transforms && transforms.parentLink) {
@@ -1494,17 +1686,21 @@ export function _addSplatToScene(buffer, ext, name, color, stlId, transforms, fi
   return entry;
 }
 
-export function loadSplatFile(file) {
-  const reader = new FileReader();
-  reader.onload = (e) => {
-    const buffer = e.target.result;
+export async function loadSplatFile(file) {
+  const status = beginLoad(file.name, file.size);
+  try {
+    const buffer = await readFileWithProgress(file, status);
     const ext = file.name.split('.').pop().toLowerCase();
     const baseName = file.name.replace(/\.(splat|ksplat|spz)$/i, '');
     const color = nextColor();
     const stlId = Date.now() + '_' + Math.random().toString(36).slice(2, 8);
-    _addSplatToScene(buffer, ext, baseName, color, stlId, null, file.name, true);
-  };
-  reader.readAsArrayBuffer(file);
+    status.update('Preparing splat…');
+    await nextPaint();
+    _learnSourcePath(_addSplatToScene(buffer, ext, baseName, color, stlId, null, file.name, true, status), file);
+  } catch (err) {
+    console.error('[Splat] Failed to load', file.name, err);
+    status.fail(`Failed: ${err?.message || err}`);
+  }
 }
 
 // ============================================================
@@ -1658,6 +1854,7 @@ export async function duplicateSTL(srcEntry) {
     newEntry.mesh.material.opacity = srcEntry.opacity;
   }
   if (newEntry && srcEntry.origin) shiftObjectGeometry(newEntry, srcEntry.origin);
+  if (newEntry && srcEntry._sourcePath) newEntry._sourcePath = srcEntry._sourcePath;
   if (newEntry && newEntry.isPointCloud) {
     newEntry.pointSize = srcEntry.pointSize ?? DEFAULT_POINT_SIZE;
     newEntry.pointShape = srcEntry.pointShape || 'square';
