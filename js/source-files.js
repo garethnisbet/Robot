@@ -15,18 +15,30 @@ export function isSourceFileName(name) {
   return SOURCE_EXTS.includes(String(name).split('.').pop().toLowerCase());
 }
 
-async function _locate(name, size, fresh = false) {
-  if (typeof fetch !== 'function' || !isSourceFileName(name)) return [];
+// Ask server.py for files with this name. Resolves to
+// { matches, others }, each [{ path, size, distance }]: `matches` are
+// same-size files when a size is given (all name matches otherwise), `others`
+// the name-only matches. With `near` (the file's old absolute path) the
+// server searches outward from that folder and `distance` is how many folder
+// levels up it had to go; without it, distance is null. `fresh` makes the
+// server re-walk the disk instead of using its recent index.
+export async function findSourceFile(name, { size = null, near = null, fresh = false } = {}) {
+  const none = { matches: [], others: [] };
+  if (typeof fetch !== 'function' || !isSourceFileName(name)) return none;
   const q = new URLSearchParams({ name });
   if (size != null) q.set('size', String(size));
+  if (near) q.set('near', near);
   if (fresh) q.set('fresh', '1');
   try {
     const r = await fetch('/api/files/locate?' + q);
-    if (!r.ok) return [];
+    if (!r.ok) return none;
     const data = await r.json();
-    return Array.isArray(data.paths) ? data.paths : [];
+    return {
+      matches: Array.isArray(data.matches) ? data.matches : [],
+      others: Array.isArray(data.others) ? data.others : [],
+    };
   } catch {
-    return [];
+    return none;
   }
 }
 
@@ -34,14 +46,8 @@ async function _locate(name, size, fresh = false) {
 // exact size (newest first if several match), or null if the server can't
 // find it.
 export async function locateSourcePath(file) {
-  const paths = await _locate(file.name, file.size);
-  return paths[0] || null;
-}
-
-// Every file under the server's search roots with this name, newest first.
-// No size filter: the point is to find a file that moved or was re-exported.
-export function searchSourceFiles(name) {
-  return _locate(name, null, true);
+  const { matches } = await findSourceFile(file.name, { size: file.size });
+  return matches[0]?.path || null;
 }
 
 // Read a file by absolute path through the server, reporting progress to a
