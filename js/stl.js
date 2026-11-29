@@ -18,7 +18,7 @@ import { removeCollisionMesh } from './collision.js';
 import { refreshObjectLockSelect } from './locks.js';
 import { dbSaveFileHandle, dbLoadFileHandle } from './storage.js';
 import { beginLoad, nextPaint, readFileWithProgress } from './load-status.js';
-import { locateSourcePath, searchSourceFiles, fetchSourceFile } from './source-files.js';
+import { locateSourcePath, findSourceFile, fetchSourceFile } from './source-files.js';
 
 // ============================================================
 // Loaders & colour palette
@@ -270,10 +270,13 @@ function _promptForSourceFiles(wanted, handles) {
     box.appendChild(title);
 
     const anyPath = wanted.some(w => w.path);
+    const anyCandidates = wanted.some(w => w.candidates?.length);
     const msg = document.createElement('div');
     msg.style.cssText = 'margin-bottom:8px;color:#bbb;';
     msg.textContent = (anyPath
-      ? 'The point cloud / splat data was not found where the scene expected it. '
+      ? 'The point cloud / splat data was not found where the scene expected it' +
+        (anyCandidates ? ', and the search found no single exact match nearby. Pick a file below, or browse. '
+                       : ', and a search found nothing with the same name. ')
       : 'Only the position and orientation were saved in the scene file. ') +
       'Load the data to place ' + (names.length > 1 ? 'them' : 'it') + ' correctly.';
     box.appendChild(msg);
@@ -337,40 +340,52 @@ function _promptForSourceFiles(wanted, handles) {
       }));
     }
 
-    // Search the server's roots by file name; each file gets a list of
-    // matches, newest first, with the newest preselected.
-    const searchBtn = mkBtn('Search…', !haveHandles, async () => {
+    // A file's candidate list: radio buttons, nearest first, the first one
+    // preselected. Files whose size differs from the saved one are flagged.
+    const showCandidates = (w, list) => {
+      const results = rows.get(w.name);
+      results.textContent = '';
+      if (list.length === 0) {
+        results.style.color = '#f99';
+        results.textContent = 'No file with this name under the server\u2019s search roots.';
+        return false;
+      }
+      results.style.color = '#ccc';
+      list.forEach((m, i) => {
+        const lab = document.createElement('label');
+        lab.style.cssText = 'display:flex;gap:6px;align-items:flex-start;cursor:pointer;word-break:break-all;margin:2px 0;';
+        const radio = document.createElement('input');
+        radio.type = 'radio';
+        radio.name = 'src_' + w.name;
+        radio.value = m.path;
+        radio.checked = i === 0;
+        radio.style.cssText = 'margin-top:2px;flex:none;';
+        const txt = document.createElement('span');
+        txt.textContent = m.path;
+        if (w.size && m.size != null && m.size !== w.size) {
+          const note = document.createElement('span');
+          note.style.color = '#d9a050';
+          note.textContent = '  (different size from the saved file)';
+          txt.appendChild(note);
+        }
+        lab.append(radio, txt);
+        results.appendChild(lab);
+      });
+      return true;
+    };
+
+    // Search again on demand: a fresh walk outward from the old folder,
+    // listing every file with the name, nearest first.
+    const searchBtn = mkBtn(anyCandidates ? 'Search again' : 'Search\u2026', !haveHandles && !anyCandidates, async () => {
       searchBtn.disabled = true;
-      searchBtn.textContent = 'Searching…';
+      searchBtn.textContent = 'Searching\u2026';
       let found = 0;
       for (const w of wanted) {
-        const results = rows.get(w.name);
-        results.textContent = 'Searching…';
-        const paths = (await searchSourceFiles(w.name)).filter(p => p !== w.path);
-        results.textContent = '';
-        if (paths.length === 0) {
-          results.style.color = '#f99';
-          results.textContent = 'No file with this name under the server’s search roots.';
-          continue;
-        }
-        found++;
-        results.style.color = '#ccc';
-        paths.forEach((p, i) => {
-          const lab = document.createElement('label');
-          lab.style.cssText = 'display:flex;gap:6px;align-items:flex-start;cursor:pointer;word-break:break-all;margin:2px 0;';
-          const radio = document.createElement('input');
-          radio.type = 'radio';
-          radio.name = 'src_' + w.name;
-          radio.value = p;
-          radio.checked = i === 0;
-          radio.style.cssText = 'margin-top:2px;flex:none;';
-          const txt = document.createElement('span');
-          txt.textContent = p;
-          lab.append(radio, txt);
-          results.appendChild(lab);
-        });
+        rows.get(w.name).textContent = 'Searching\u2026';
+        const { matches } = await findSourceFile(w.name, { near: w.path, fresh: true });
+        if (showCandidates(w, matches.filter(m => m.path !== w.path))) found++;
       }
-      searchBtn.textContent = found ? 'Search again' : 'Search…';
+      searchBtn.textContent = found ? 'Search again' : 'Search\u2026';
       searchBtn.disabled = false;
       useBtn.style.display = found ? '' : 'none';
     });
@@ -385,7 +400,8 @@ function _promptForSourceFiles(wanted, handles) {
       overlay.remove();
       resolve(map);
     });
-    useBtn.style.display = 'none';
+    useBtn.style.display = anyCandidates ? '' : 'none';
+    for (const w of wanted) if (w.candidates?.length) showCandidates(w, w.candidates);
     btnRow.appendChild(useBtn);
 
     // Called synchronously from the click so the picker still has activation.
@@ -514,27 +530,73 @@ export async function restoreSTLsFromState(records) {
     console.log('[Load Scene] Need source files:', missingFiles.map(_srcNameOf).join(', '));
     const loadingEl = document.getElementById('loading');
 
-    // First choice: the absolute path saved with the scene, read through
-    // server.py. Duplicated objects share a file, so read each path once.
+    // Each file is looked for automatically, one progress card per file:
+    //   1. the absolute path saved with the scene;
+    //   2. the folder that another file from the same old folder turned up in
+    //      (scans usually move together);
+    //   3. a server-side search outward from the old folder, nearest first.
+    //      A single nearest file with the saved name and size loads without
+    //      asking. Anything less certain is offered in the dialog instead.
+    // Duplicated objects share a file, so each path is read only once.
     const byPath = new Map();
-    const readPath = async (path, label, size) => {
-      if (!byPath.has(path)) {
-        const st = beginLoad(label, size || 0);
-        st.update('Reading ' + path);
-        const buf = await fetchSourceFile(path, st);
-        if (buf) st.done('Read from saved path');
-        else st.fail('Not found at ' + path);
-        byPath.set(path, buf);
-      }
+    const readPath = async (path, st) => {
+      if (!byPath.has(path)) byPath.set(path, await fetchSourceFile(path, st));
       return byPath.get(path);
     };
+    const dirOf = p => p.replace(/[\\/][^\\/]*$/, '');
+    const movedDirs = new Map();                 // old folder -> new folder
+    const candidates = new Map();                // file name -> matches for the dialog
+    let indexFresh = false;
+    const resolveAt = (rec, path, buf, st) => {
+      if (rec.sourcePath && path !== rec.sourcePath) movedDirs.set(dirOf(rec.sourcePath), dirOf(path));
+      rec.buffer = buf;
+      const moved = rec.sourcePath && path !== rec.sourcePath;
+      rec.sourcePath = path;
+      st.done(moved ? 'Found at ' + path : 'Read from saved path');
+      console.log('[Load Scene] Source file:', _srcNameOf(rec), '←', path);
+    };
+
     for (const rec of missingFiles) {
-      if (!rec.sourcePath) continue;
-      const buf = await readPath(rec.sourcePath, _srcNameOf(rec), rec.sourceSize);
-      if (buf) {
-        rec.buffer = buf;
-        console.log('[Load Scene] Read source file from saved path:', rec.sourcePath);
+      const name = _srcNameOf(rec);
+      const size = rec.sourceSize || null;
+      const sameSize = buf => !size || buf.byteLength === size;
+
+      // Another record already resolved the same file.
+      const known = rec.sourcePath && byPath.get(rec.sourcePath);
+      if (known) { rec.buffer = known; continue; }
+
+      const st = beginLoad(name, size || 0);
+      if (rec.sourcePath) {
+        st.update('Reading saved path…');
+        const buf = await readPath(rec.sourcePath, st);
+        if (buf) { resolveAt(rec, rec.sourcePath, buf, st); continue; }
       }
+
+      const oldDir = rec.sourcePath ? dirOf(rec.sourcePath) : null;
+      if (oldDir && movedDirs.has(oldDir)) {
+        const guess = movedDirs.get(oldDir) + rec.sourcePath.slice(oldDir.length);
+        st.update('Trying the folder the other files moved to…');
+        const buf = await readPath(guess, st);
+        if (buf && sameSize(buf)) { resolveAt(rec, guess, buf, st); continue; }
+      }
+
+      st.update(rec.sourcePath ? 'Not at saved path; searching nearby folders…' : 'Searching for file…');
+      // Without a saved path the server walks its whole index: refresh it once.
+      const found = await findSourceFile(name, { size, near: rec.sourcePath || null, fresh: !rec.sourcePath && !indexFresh });
+      if (!rec.sourcePath) indexFresh = true;
+      const sized = size ? found.matches : [];
+      const certain = sized.length === 1
+        || (sized.length > 1 && sized[0].distance != null && sized[0].distance < sized[1].distance);
+      if (certain) {
+        st.update('Found; reading…');
+        const buf = await readPath(sized[0].path, st);
+        if (buf) { resolveAt(rec, sized[0].path, buf, st); continue; }
+      }
+      const list = size ? [...sized, ...found.others] : found.matches;
+      candidates.set(name, list.filter(m => m.path !== rec.sourcePath));
+      st.fail(candidates.get(name).length
+        ? 'Not found automatically; pick a match in the dialog'
+        : 'Not found; locate it manually');
     }
 
     let remaining = missingFiles.filter(r => !r.buffer);
@@ -552,7 +614,10 @@ export async function restoreSTLsFromState(records) {
         loadingEl.style.display = 'block';
         loadingEl.textContent = 'Waiting for source file' + (remaining.length > 1 ? 's' : '') + '…';
       }
-      const wanted = remaining.map(r => ({ name: _srcNameOf(r), path: r.sourcePath || null, size: r.sourceSize || null }));
+      const wanted = remaining.map(r => ({
+        name: _srcNameOf(r), path: r.sourcePath || null, size: r.sourceSize || null,
+        candidates: candidates.get(_srcNameOf(r)) || [],
+      }));
       const files = await _promptForSourceFiles(wanted, handles);
       if (!files) break;                                   // skipped
 
@@ -564,12 +629,11 @@ export async function restoreSTLsFromState(records) {
         if (!file) continue;
         if (file.path) {
           // Picked from a server-side search: read by path, and save that path.
-          const buf = await readPath(file.path, name, rec.sourceSize);
-          if (buf) {
-            rec.buffer = buf;
-            rec.sourcePath = file.path;
-            console.log('[Load Scene] Resolved source file:', name, '←', file.path);
-          }
+          const st = beginLoad(name, rec.sourceSize || 0);
+          st.update('Reading ' + file.path);
+          const buf = await readPath(file.path, st);
+          if (buf) resolveAt(rec, file.path, buf, st);
+          else st.fail('Could not read ' + file.path);
           continue;
         }
         const st = beginLoad(file.name, file.size);

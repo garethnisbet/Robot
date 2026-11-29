@@ -48,7 +48,9 @@ Session routing:
   GET /sessions  →  list active session IDs
 
 Source files for point clouds and splats (scene JSON stores their paths):
-  GET /api/files/locate?name=<file name>[&size=<bytes>]  →  {"paths": [...]}
+  GET /api/files/locate?name=<file name>[&size=<bytes>][&near=<old path>][&fresh=1]
+        →  {"paths": [...], "matches": [{path, size, distance}], "others": [...]}
+        near: search outward from the old file's folder, nearest first
   GET /api/files/read?path=<absolute path>                →  the file's bytes
   Loopback clients only (unless --allow-remote-files), .ply/.splat/.ksplat/.spz
   only, and only beneath the search roots (--search-root, default: home dir).
@@ -227,6 +229,66 @@ def _build_file_index():
     return files
 
 
+def _skip_dir(d: str) -> bool:
+    return d.startswith(".") or d in SKIP_DIRS
+
+
+def _search_outward(key: str, near: Path, size, deadline: float):
+    """Find files named `key` (lowercased), nearest to `near` first.
+
+    Starts in near's folder (or its nearest existing ancestor), then widens one
+    parent at a time up to the search root that holds it, each step skipping
+    the subtree already searched; other roots come last. `distance` is how
+    many levels up the search had to go. With a size, the walk stops after the
+    first level that holds a same-size file: a file that moved a folder or two
+    is found without walking the whole disk. Returns (matches, others):
+    same-size hits, and name-only hits (all hits when size is None), each a
+    list of (path, size, distance)."""
+    start = near.parent
+    while not start.is_dir() and start != start.parent:
+        start = start.parent
+    root = next((r for r in search_roots if start.is_relative_to(r)), None)
+    if root is None:
+        return None                                     # hint outside the roots
+    matches, others = [], []
+
+    def walk(top: Path, skip_child, distance):
+        for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
+            if dirpath == str(top):
+                dirnames[:] = [d for d in dirnames
+                               if not _skip_dir(d) and (skip_child is None or d != skip_child)]
+            else:
+                dirnames[:] = [d for d in dirnames if not _skip_dir(d)]
+            for fn in filenames:
+                if fn.lower() != key:
+                    continue
+                full = os.path.join(dirpath, fn)
+                try:
+                    sz = os.path.getsize(full)
+                except OSError:
+                    continue
+                (matches if size is not None and sz == size else others).append((full, sz, distance))
+            if time.monotonic() > deadline:
+                return False
+        return True
+
+    level, prev, cur = 0, None, start
+    while True:
+        if not walk(cur, prev.name if prev else None, level):
+            log.warning("nearby source-file search hit the time limit")
+            break
+        if matches:
+            break
+        if cur == root:
+            # Nothing near: the remaining roots, as far away as it gets.
+            for other in search_roots:
+                if other != root and not walk(other, None, level + 1):
+                    break
+            break
+        level, prev, cur = level + 1, cur, cur.parent
+    return matches, others
+
+
 async def locate_file_handler(request):
     if not _file_access_allowed(request):
         raise web.HTTPForbidden(text="source-file access is limited to localhost")
@@ -237,6 +299,32 @@ async def locate_file_handler(request):
     size = int(size) if size and size.isdigit() else None
 
     key = Path(name).name.lower()
+
+    def by_nearness(hits):
+        def mtime(p):
+            try:
+                return os.path.getmtime(p)
+            except OSError:
+                return 0
+        return sorted(hits, key=lambda h: (h[2], -mtime(h[0])))[:50]
+
+    def as_json(hits):
+        return [{"path": p, "size": sz, "distance": d} for p, sz, d in hits]
+
+    # near=<old absolute path>: search outward from where the file used to be.
+    near = request.query.get("near", "")
+    if near and os.path.isabs(near):
+        deadline = time.monotonic() + WALK_TIME_LIMIT
+        result = await asyncio.get_running_loop().run_in_executor(
+            None, _search_outward, key, Path(near).resolve(), size, deadline)
+        if result is not None:
+            matches, others = by_nearness(result[0]), by_nearness(result[1])
+            primary = matches if size is not None else others
+            return web.json_response({
+                "paths": [p for p, _, _ in primary],
+                "matches": as_json(primary),
+                "others": as_json(others) if size is not None else [],
+            })
 
     async def lookup(rebuild):
         if rebuild:
@@ -254,7 +342,12 @@ async def locate_file_handler(request):
     if not hits and not fresh:
         hits = await lookup(True)
     hits.sort(key=lambda h: -os.path.getmtime(h[0]))       # newest first
-    return web.json_response({"paths": [p for p, _ in hits[:50]]})
+    hits = hits[:50]
+    return web.json_response({
+        "paths": [p for p, _ in hits],
+        "matches": [{"path": p, "size": sz, "distance": None} for p, sz in hits],
+        "others": [],
+    })
 
 
 async def read_file_handler(request):
