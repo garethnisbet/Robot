@@ -297,17 +297,6 @@ export function setFloorSize(radius) {
   gridPlane.geometry = new THREE.PlaneGeometry(ext * 2, ext * 2);
 }
 
-// Render one frame for capture. With transparent=true the scene background is
-// dropped for this frame only, so the canvas (alpha: true) reads back with
-// alpha 0 wherever nothing was drawn. The next animate() frame restores it.
-export function renderFrame({ transparent = false } = {}) {
-  State.orbitControls.update();
-  const bg = State.scene.background;
-  if (transparent) State.scene.background = null;
-  State.renderer.render(State.scene, State.activeCamera);
-  State.scene.background = bg;
-}
-
 // ============================================================
 // Navigation gizmo (Blender-style, Canvas 2D)
 // ============================================================
