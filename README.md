@@ -2,6 +2,10 @@
 
 Interactive 3D visualisation and control for robots and scientific instruments. Config-driven — works with any device defined by a JSON config and GLB model. Includes forward and inverse kinematics, mesh import, collision detection, and a remote control API.
 
+![Two Yaskawa robots placed in a Gaussian splat and point-cloud scan of a beamline hutch, with the IK control panel](README_IMAGES/i13_1.jpg)
+
+![A Yaskawa robot carrying a detector beside a diffractometer, in a splat and point-cloud scan of the experimental hutch](README_IMAGES/screenshot_2026-09-25T17-24-37.jpg)
+
 ## Supported Devices
 
 | Device | Config | Type | Description |
